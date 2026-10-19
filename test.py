@@ -302,6 +302,103 @@ def load_checkpoint_compatible(model, checkpoint_path, device):
     return model
 
 
+def run_timing_inference(args, model, images_list, device):
+    if args.adapt:
+        raise ValueError("Timing-only mode does not support --adapt")
+    if args.timing_repeats < 1 or args.timing_warmup < 0:
+        raise ValueError("Timing repeats must be positive and warm-up count non-negative")
+
+    timing_rows = []
+    encoding_samples = []
+    decoding_samples = []
+
+    for img_path in tqdm(sorted(images_list), desc="Timing inference"):
+        if not img_path.endswith(".npy"):
+            raise ValueError(f"Timing-only mode expects .npy inputs: {img_path}")
+        x = load_image(
+            img_path,
+            min_val=args.min_val,
+            max_val=args.max_val,
+            arch=args.architecture,
+        ).to(device)
+
+        with torch.no_grad():
+            for _ in range(args.timing_warmup):
+                warmup = model.compress(x)
+                model.decompress(warmup["strings"], warmup["shape"])
+            torch.cuda.synchronize(device)
+
+            for repetition in range(1, args.timing_repeats + 1):
+                torch.cuda.synchronize(device)
+                encode_start = time.perf_counter()
+                encoded = model.compress(x)
+                torch.cuda.synchronize(device)
+                encode_seconds = time.perf_counter() - encode_start
+
+                decode_start = time.perf_counter()
+                model.decompress(encoded["strings"], encoded["shape"])
+                torch.cuda.synchronize(device)
+                decode_seconds = time.perf_counter() - decode_start
+
+                encoding_samples.append(encode_seconds)
+                decoding_samples.append(decode_seconds)
+                timing_rows.append({
+                    "row_type": "sample",
+                    "image": os.path.basename(img_path),
+                    "repetition": repetition,
+                    "height": x.shape[2],
+                    "width": x.shape[3],
+                    "encoding_s": encode_seconds,
+                    "decoding_s": decode_seconds,
+                })
+
+    output_path = args.timing_output
+    run_id = time.strftime("%Y%m%dT%H%M%S")
+    fieldnames = [
+        "run_id", "architecture", "run_name", "dataset", "split", "row_type",
+        "image", "repetition", "image_count", "repeats", "warmup",
+        "height", "width", "encoding_s", "decoding_s",
+        "encoding_std_s", "decoding_std_s",
+    ]
+    with open(output_path, "a", newline="") as timing_file:
+        writer = csv.DictWriter(timing_file, fieldnames=fieldnames)
+        if timing_file.tell() == 0:
+            writer.writeheader()
+        for row in timing_rows:
+            writer.writerow({
+                "run_id": run_id,
+                "architecture": args.architecture,
+                "run_name": args.run_name,
+                "dataset": args.dataset,
+                "split": args.split,
+                "repeats": args.timing_repeats,
+                "warmup": args.timing_warmup,
+                **row,
+            })
+        writer.writerow({
+            "run_id": run_id,
+            "architecture": args.architecture,
+            "run_name": args.run_name,
+            "dataset": args.dataset,
+            "split": args.split,
+            "row_type": "average",
+            "image_count": len(images_list),
+            "repeats": args.timing_repeats,
+            "warmup": args.timing_warmup,
+            "encoding_s": float(np.mean(encoding_samples)),
+            "decoding_s": float(np.mean(decoding_samples)),
+            "encoding_std_s": float(np.std(encoding_samples)),
+            "decoding_std_s": float(np.std(decoding_samples)),
+        })
+
+    print(f"Timing samples saved to {output_path}")
+    print(f"Images: {len(images_list)} | Repeats/image: {args.timing_repeats} | Warm-ups/image: {args.timing_warmup}")
+    print(f"Average encoding time: {np.mean(encoding_samples):.6f} s/image")
+    print(f"Average decoding time: {np.mean(decoding_samples):.6f} s/image")
+    print(f"Encoding standard deviation: {np.std(encoding_samples):.6f} s")
+    print(f"Decoding standard deviation: {np.std(decoding_samples):.6f} s")
+
+
 def get_model_module(architecture):
     if architecture in ("PACT", "PACT_EGH"):
         return importlib.import_module(f".{architecture}", "src.models")
@@ -521,9 +618,12 @@ def report_deepspeed_profile(args=None, show_layers=False):
 def test(args, profiles):
     device = torch.device("cuda")
     
-    images_list = os.listdir(args.data_dir)
-    assert len(images_list) > 0, f"No files found in {args.dataset}/{args.split}"
-    images_list = [os.path.join(args.data_dir, f) for f in images_list if f.endswith('.npy')]
+    images_list = [
+        os.path.join(args.data_dir, filename)
+        for filename in os.listdir(args.data_dir)
+        if filename.endswith(".npy")
+    ]
+    assert images_list, f"No .npy files found in {args.dataset}/{args.split}"
 
     model_dataset = "nga" if args.adapt else args.dataset
     if args.adapt:
@@ -541,6 +641,10 @@ def test(args, profiles):
     model = load_checkpoint_compatible(model, ckpt_path, device)
     model.update(get_scale_table(0.12, 64, args.num))
     model = model.to(device)
+    if args.timing_only:
+        run_timing_inference(args, model, images_list, device)
+        return
+
     log_dir = os.path.join(
         "/scratch/zb7df/logs/",
         args.run_name,
@@ -584,8 +688,6 @@ def test(args, profiles):
         # x_pad = pad(x, p)
         img_name = img_path.split('/')[-1]
         # print(img_name)
-        torch.cuda.synchronize()
-        enc_start = time.time()
         with torch.no_grad():
             if image_index == 0 and args.architecture == "PACT_EGH":
                 channel_variances = model_module.compute_ga_channel_variances(model, x)
@@ -601,16 +703,18 @@ def test(args, profiles):
 
             energies = model_module.compute_group_energy(model, x) # REMOVED PAD
             # print("---- Group Energy:", energies)
+            torch.cuda.synchronize()
+            enc_start = time.perf_counter()
             out_enc = model.compress(x) # REMOVED PAD
-        torch.cuda.synchronize()
-        enc_t = time.time() - enc_start
+            torch.cuda.synchronize()
+            enc_t = time.perf_counter() - enc_start
         
-        torch.cuda.synchronize()
-        dec_start = time.time()
         with torch.no_grad():
+            torch.cuda.synchronize()
+            dec_start = time.perf_counter()
             out_dec = model.decompress(out_enc["strings"], out_enc["shape"])
-        torch.cuda.synchronize()
-        dec_t = time.time() - dec_start
+            torch.cuda.synchronize()
+            dec_t = time.perf_counter() - dec_start
         # x_hat = crop(out_dec["x_hat"], (h,w))
         x_hat = out_dec["x_hat"]  # REMOVED CROP
 
@@ -722,6 +826,10 @@ def parse_args(argv):
     parser.add_argument("--adapt", action="store_true", help="Adapt the model to the input data")
     parser.add_argument("--latent-dct", action="store_true", help="Apply DCT across latent channels")
     parser.add_argument("--latent-dct-grps", type=int, default=1, help="Number of channel groups for the latent DCT")
+    parser.add_argument("--timing-only", action="store_true", help="Time only image compression and decompression")
+    parser.add_argument("--timing-repeats", type=int, default=10, help="Measured encode/decode repetitions per image")
+    parser.add_argument("--timing-warmup", type=int, default=1, help="Unmeasured encode/decode warm-ups per image")
+    parser.add_argument("--timing-output", type=str, default="timing_inference.csv", help="CSV path for timing samples and averages")
     args = parser.parse_args(argv)
     return args
 
@@ -745,7 +853,7 @@ def main(argv):
         raise ValueError("Unknown dataset structure. Please check the data_path.")
 
     # profiles = report_component_profiles(args=args, show_layers=False)
-    profiles = report_deepspeed_profile(args=args, show_layers=False)
+    profiles = None if args.timing_only else report_deepspeed_profile(args=args, show_layers=False)
 
     test(args, profiles)
 
