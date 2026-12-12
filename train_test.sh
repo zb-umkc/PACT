@@ -16,12 +16,12 @@
 
 # For Sandia data
 lambdas=(
-    "0.0008,0.0625"
-    "0.0016,0.125"
-    "0.0033,0.25"
+    # "0.0008,0.0625"
+    # "0.0016,0.125"
+    # "0.0033,0.25"
     "0.0067,0.5"
-    "0.0175,1.3125"
-    "0.03,2.25"
+    # "0.0175,1.3125"
+    # "0.03,2.25"
 )
 
 # 8 Latent DCT Groups
@@ -64,22 +64,22 @@ for pair in "${lambdas[@]}"; do
     #     -g "8" \
     #     --run-name "sar-pact/g8_egh_alpha0.01_bs16"
 
-    # # Test: 1024x1024
+    # Test: 1024x1024
+    python test.py \
+        -a "PACT_EGH" \
+        --lambda "${lmbda2}" \
+        -d "sandia" \
+        --split "test_1024" \
+        -g "8" \
+        --run-name "sar-pact/g8_egh_alpha0.01"
+
+    # # Test: 256x256 (n=1000)
     # python test.py \
     #     -a "PACT" \
     #     --lambda "${lmbda2}" \
     #     -d "sandia" \
-    #     --split "test_1024" \
+    #     --split "test_256" \
     #     -g "8" \
-    #     --run-name "sar-pact/g8_egh_alpha0.01_bs16"
-
-    # Test: 256x256 (n=1000)
-    python test.py \
-        -a "PACT" \
-        --lambda "${lmbda2}" \
-        -d "sandia" \
-        --split "test_256" \
-        -g "8" \
-        --run-name "sar-pact/g8_alpha0.01"
+    #     --run-name "sar-pact/g8_alpha0.01"
 
 done
