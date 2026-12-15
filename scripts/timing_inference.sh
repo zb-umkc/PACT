@@ -1,3 +1,8 @@
+#!/bin/bash
+# Encode/decode timing; appends to results/metrics/timing_inference.csv.
+# Usage (from anywhere):  bash scripts/timing_inference.sh
+cd "$(dirname "$0")/.."
+
 # Lambdas
   # NGA: 0.013, 0.375
   # Sandia: 0.013, 0.5

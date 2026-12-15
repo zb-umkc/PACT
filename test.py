@@ -17,109 +17,21 @@ from torchvision.transforms import ToTensor
 from pytorch_msssim import ms_ssim
 import matplotlib.pyplot as plt
 from datetime import date
-import importlib
 from deepspeed.profiling.flops_profiler import get_model_profile
 from deepspeed.accelerator import get_accelerator
 from thop import profile
 from ptflops import get_model_complexity_info
-import sarpy.io.general.nitf as nitf
 from skimage.exposure import match_histograms, adjust_gamma
+
+from src import paths
+from src.data import crop, dataset_range, load_image, load_image_nitf, pad
+from src.metrics import compute_metrics, phase_error, psnr, sqnr
+from src.models import factory
+from src.models.factory import ARCHITECTURES, get_model_class, get_model_module
+from src.utils.meters import AverageMeter
 
 torch.backends.cudnn.deterministic = True
 torch.backends.cudnn.benchmark = False
-
-
-def pad(x, p=2 ** 6):
-    h, w = x.size(2), x.size(3)
-    H = (h + p - 1) // p * p
-    W = (w + p - 1) // p * p
-    padding_left = (W - w) // 2
-    padding_right = W - w - padding_left
-    padding_top = (H - h) // 2
-    padding_bottom = H - h - padding_top
-    return F.pad(
-        x,
-        (padding_left, padding_right, padding_top, padding_bottom),
-        mode="constant",
-        value=0,
-    )
-
-def crop(x, size):
-    H, W = x.size(2), x.size(3)
-    h, w = size
-    padding_left = (W - w) // 2
-    padding_right = W - w - padding_left
-    padding_top = (H - h) // 2
-    padding_bottom = H - h - padding_top
-    return F.pad(
-        x,
-        (-padding_left, -padding_right, -padding_top, -padding_bottom),
-        mode="constant",
-        value=0,
-    )
-    
-def load_image(filepath: str, min_val: float = -5000.0, max_val: float = 5000.0, arch=None):
-    # W x H x C
-    img_np = np.load(filepath).astype(np.float32)
-
-    # C x W x H
-    img_np = np.stack([img_np[:,:,0], img_np[:,:,1]], axis=0)
-    if arch == "AHT":
-        zeros = np.zeros((1, img_np.shape[1], img_np.shape[2]))
-        img_np = np.concatenate([img_np, zeros], axis=0)
-    
-    img = torch.tensor(img_np, dtype=torch.float32).unsqueeze(0)
-    img = (img - min_val) / (max_val - min_val)
-
-    return img
-
-def load_image_nitf(filepath: str, min_val: float = -5000.0, max_val: float = 5000.0):
-
-    sar_data         = nitf.NITFReader(filepath)
-    sar_image        = sar_data.read_raw()
-    with open(filepath, "rb") as f:
-        sar_header   = f.read(sar_data.nitf_details.img_segment_offsets[0])
-        
-        if 0:
-            print("\n****************\n")
-            print(sar_header)
-            print("\n****************\n")
-        f.seek(sar_data.nitf_details.des_subheader_offsets[0])
-        sar_metadata = f.read()
-        
-        if 0:
-            print("\n****************\n")
-            print(sar_metadata)
-            print("\n****************\n")
-        
-    sar_image        = np.clip(sar_image, min_val, max_val)
-    # sar_image        = (sar_image - min_val) / (max_val - min_val)
-    sar_image        = torch.tensor(sar_image).permute(2, 0, 1)
-
-    c, h, w = sar_image.shape
-    ps = 128
-
-    # Calculate padding required along each dimension
-    pad_y = (ps - (h % ps)) % ps
-    pad_x = (ps - (w % ps)) % ps
-
-    # Pad the image using reflection (mirror) padding
-    padding = (0, pad_x, 0, pad_y)  # (left, right, top, bottom)
-    gt_sar = F.pad(sar_image, padding, mode='reflect').permute(1, 2, 0)
-
-    # return {
-    #     "img": sar_image,
-    #     "sar_header": sar_header,
-    #     "sar_metadata": sar_metadata
-    # }
-
-    print(f"SHAPE: {gt_sar.shape}, MIN: {gt_sar.min()}, MAX: {gt_sar.max()}")
-
-    # Export as .npy
-    np.save(filepath.replace(".nitf", ".npy"), gt_sar.numpy())
-    sys.exit()
-
-    return gt_sar.unsqueeze(0)
 
 
 def sandia2nga_transform(I, Q, nga_reference, use_gamma=False, plot_hist=False):
@@ -148,7 +60,7 @@ def sandia2nga_transform(I, Q, nga_reference, use_gamma=False, plot_hist=False):
         axes[2].hist(matched_amp.flatten(), bins=100, alpha=0.5)
         axes[2].set_title("Matched Amplitude")
         plt.tight_layout()
-        plt.savefig("plots/amp_hist_matching.png")
+        plt.savefig(paths.PLOTS_DIR / "amp_hist_matching.png")
 
     # Preserve phase, apply new amplitude
     # safe_amp = np.where(orig_amp > 1e-8, orig_amp, 1.0)
@@ -176,7 +88,7 @@ def sandia2nga_inverse(recon_I, recon_Q, orig_amp):
     axes[2].hist(inverted_amp.flatten(), bins=100, alpha=0.5)
     axes[2].set_title("Inverted Amplitude (Final)")
     plt.tight_layout()
-    plt.savefig("plots/amp_hist_matching_inv.png")
+    plt.savefig(paths.PLOTS_DIR / "amp_hist_matching_inv.png")
 
     safe_amp = np.where(recon_amp > 1e-8, recon_amp, 1.0)
     scale = np.where(recon_amp > 1e-8, inverted_amp / safe_amp, 0.0)
@@ -184,100 +96,6 @@ def sandia2nga_inverse(recon_I, recon_Q, orig_amp):
     return recon_I * scale, recon_Q * scale
 
 
-# def psnr(a: torch.Tensor, b: torch.Tensor, max_val: int = 255):
-#     return 20 * math.log10(max_val) - 10 * torch.log10((a - b).pow(2).mean())
-
-def psnr(a, b):
-    mse_loss = nn.MSELoss()
-    mse = mse_loss(a, b).item()
-    # psnr = 10 * torch.log10(1 / mse)
-    psnr = 10*np.log10(1/mse)
-
-    return mse, psnr
-
-def sqnr(target, pred, neighborhood_size=5):
-    device = torch.device("cpu")
-    target = target.to(device)
-    pred = pred.to(device)
-    signal_power = torch.nn.functional.conv2d((target**2), 
-                                              torch.ones(1, 1, neighborhood_size, neighborhood_size))
-    noise = target - pred
-    noise_power = torch.nn.functional.conv2d((noise**2), 
-                                             torch.ones(1, 1, neighborhood_size, neighborhood_size))
-    sqnr = torch.mean(10*torch.log10((signal_power+1e-10)/(noise_power+1e-10)))
-    
-    return sqnr
-
-def phase_error(phase1, phase2):
-    return torch.mean(torch.abs(phase1 - phase2))
-
-def compute_metrics(
-        x: torch.Tensor,
-        x_hat: torch.Tensor,
-        min_val: float,
-        max_val: float,
-        arch: str,
-    ) -> Dict[str, Any]:
-
-    metrics: Dict[str, Any] = {}
-
-    if arch == "AHT":
-        x = x[:, :2, :, :]
-        x_hat = x_hat[:, :2, :, :]
-
-    ### I/Q Error
-    # (0, 1)
-    orig_iq = x
-    rec_iq = torch.clamp(x_hat, 0, 1)
-    _, metrics["psnr_iq"] = psnr(orig_iq, rec_iq)
-    metrics["msssim_iq"] = ms_ssim(rec_iq, orig_iq, data_range=1.0).item()
-
-    ### Amp Error
-    # (0, 1) -> (-5000, 5000)
-    orig_denorm = (x * (max_val - min_val)) + min_val
-    rec_denorm = (x_hat * (max_val - min_val)) + min_val
-    amp_max_val = torch.sqrt(torch.tensor(max_val ** 2 + min_val ** 2))
-
-    # I/Q -> Amplitude: (0, 1)
-    orig_amp = torch.sqrt(torch.sum(orig_denorm ** 2, dim=1, keepdim=True))/amp_max_val
-    rec_amp = torch.sqrt(torch.sum(rec_denorm ** 2, dim=1, keepdim=True))/amp_max_val
-    rec_amp = torch.clamp(rec_amp, 0, 1)
-
-    _, metrics["psnr_amp"] = psnr(orig_amp, rec_amp)
-    metrics["sqnr_amp"] = sqnr(orig_amp, rec_amp).item()
-    metrics["msssim_amp"] = ms_ssim(rec_amp, orig_amp, data_range=1.0).item()
-
-    ### Phase Error
-    # I/Q -> Phase: (-pi, pi)
-    orig_phase = torch.atan2(orig_denorm[0, 1, :, :], orig_denorm[0, 0, :, :])
-    rec_phase = torch.atan2(rec_denorm[0, 1, :, :], rec_denorm[0, 0, :, :])
-    metrics["mae_phase"] = phase_error(orig_phase, rec_phase).item()
-
-    ### NRCS Error
-    metrics["mse_nrcs"], _ = psnr(orig_amp**2, rec_amp**2)
-
-    return metrics
-
-
-class AverageMeter:
-    """Compute running average."""
-
-    def __init__(self):
-        self.val = 0
-        self.avg = 0
-        self.sum = 0
-        self.count = 0
-
-    def update(self, val, n=1):
-
-        if type(val) == torch.Tensor:
-            val = val.detach().cpu()
-
-        self.val = val
-        self.sum += val * n
-        self.count += n
-        self.avg = self.sum / self.count
-        
 def get_scale_table(min, max, levels):
     """Returns table of logarithmically scales."""
     return torch.exp(torch.linspace(math.log(min), math.log(max), levels))
@@ -399,39 +217,15 @@ def run_timing_inference(args, model, images_list, device):
     print(f"Decoding standard deviation: {np.std(decoding_samples):.6f} s")
 
 
-def get_model_module(architecture):
-    if architecture in ("PACT", "PACT_EGH"):
-        return importlib.import_module(f".{architecture}", "src.models")
-    if architecture == "AHT":
-        return importlib.import_module(".AHT", "src.models")
-    raise ValueError(f"Unknown architecture: {architecture}")
-
-
-def get_model_class(architecture):
-    module = get_model_module(architecture)
-    return module.AHTModel if architecture == "AHT" else module.PACTModel
-
-
 def build_model(args, M=None, N=None, dataset=None):
-    model_class = get_model_class(args.architecture)
-    if args.architecture == "PACT":
-        return model_class(
-            M=320 if M is None else M,
-            N=192 if N is None else N,
-            G=args.groups,
-        )
-    if args.architecture == "PACT_EGH":
-        return model_class(
-            dataset=dataset or args.dataset,
-            M=320 if M is None else M,
-            N=192 if N is None else N,
-            G=args.groups,
-            latent_dct=args.latent_dct,
-            latent_dct_grps=args.latent_dct_grps,
-        )
-    return model_class(
-        **({} if M is None else {"M": M}),
-        **({} if N is None else {"N": N}),
+    return factory.build_model(
+        args.architecture,
+        dataset=dataset or args.dataset,
+        groups=args.groups,
+        latent_dct=args.latent_dct,
+        latent_dct_grps=args.latent_dct_grps,
+        M=M,
+        N=N,
     )
 
 
@@ -627,13 +421,13 @@ def test(args, profiles):
 
     model_dataset = "nga" if args.adapt else args.dataset
     if args.adapt:
-        nga_reference = np.load("/scratch/zb7df/data/nga/nga_reference.npy")
+        nga_reference = np.load(os.path.join(paths.DATA_ROOT, "nga", "nga_reference.npy"))
         model = build_model(args, dataset=model_dataset)
-        ckpt_path = os.path.join("/scratch/zb7df/models/", args.run_name, "nga", f"lambda_{args.lmbda}.pth.tar")
+        ckpt_path = paths.checkpoint_path(args.run_name, "nga", args.lmbda)
 
     else:
         model = build_model(args, dataset=model_dataset)
-        ckpt_path = os.path.join("/scratch/zb7df/models/", args.run_name, args.dataset, f"lambda_{args.lmbda}.pth.tar")
+        ckpt_path = paths.checkpoint_path(args.run_name, args.dataset, args.lmbda)
     
     print(f"Instantiated model for dataset {args.dataset}")
     print(f"Loading checkpoint from {ckpt_path}")
@@ -645,12 +439,7 @@ def test(args, profiles):
         run_timing_inference(args, model, images_list, device)
         return
 
-    log_dir = os.path.join(
-        "/scratch/zb7df/logs/",
-        args.run_name,
-        args.dataset,
-        f"lambda_{args.lmbda}",
-    )
+    log_dir = paths.log_dir(args.run_name, args.dataset, args.lmbda)
 
     bpp_loss = AverageMeter()
     psnr_iq = AverageMeter()
@@ -728,7 +517,7 @@ def test(args, profiles):
 
         # # Save reconstructed I/Q for visualization
         # save_rec = x_hat.clamp(0,1).float().cpu().squeeze(0).permute(1,2,0).numpy()
-        # np.save(f"recon/{img_name}", save_rec)
+        # np.save(paths.RECON_DIR / img_name, save_rec)
 
         metrics = compute_metrics(x, x_hat, args.min_val, args.max_val, arch=args.architecture)
 
@@ -771,6 +560,8 @@ def test(args, profiles):
         results_filename = "results_full.csv"
     else:
         results_filename = "results.csv"
+    os.makedirs(paths.METRICS_DIR, exist_ok=True)
+    results_filename = paths.METRICS_DIR / results_filename
 
     fieldnames = ["arch", "model", "dataset", "test_date", "lmbda", "bpp", "psnr_iq", "msssim_iq", "psnr_amp", "sqnr_amp", 
                   "msssim_amp", "mae_phase", "mse_nrcs", "enc_time", "dec_time", 
@@ -817,11 +608,12 @@ def test(args, profiles):
 def parse_args(argv):
     parser = argparse.ArgumentParser(description="Example training script.")
     parser.add_argument("--lambda", dest="lmbda", type=float, help="Bit-rate distortion parameter (default: %(default)s)")
-    parser.add_argument("-d", "--dataset", type=str, default="nga", help="Dataset")
+    parser.add_argument("-d", "--dataset", type=str, default="nga", choices=("nga", "sandia"), help="Dataset")
+    parser.add_argument("--pol", type=str, default="HH", help="Polarization (NGA only; default: %(default)s)")
     parser.add_argument("--split", type=str, default="validation", help="Data split for inference")
     parser.add_argument("--run-name", type=str, help="Experiment name in format [arch]/[config]")
     parser.add_argument("-num", "--num", type=int, default=60)
-    parser.add_argument("-a", "--architecture", type=str, default="PACT", choices=("PACT", "PACT_EGH", "AHT"), help="Model architecture")
+    parser.add_argument("-a", "--architecture", type=str, default="PACT", choices=ARCHITECTURES, help="Model architecture")
     parser.add_argument("-g", "--groups", type=int, default=8, help="Number of groups for GConv in g_a (default: %(default)s)")
     parser.add_argument("--adapt", action="store_true", help="Adapt the model to the input data")
     parser.add_argument("--latent-dct", action="store_true", help="Apply DCT across latent channels")
@@ -829,7 +621,7 @@ def parse_args(argv):
     parser.add_argument("--timing-only", action="store_true", help="Time only image compression and decompression")
     parser.add_argument("--timing-repeats", type=int, default=10, help="Measured encode/decode repetitions per image")
     parser.add_argument("--timing-warmup", type=int, default=1, help="Unmeasured encode/decode warm-ups per image")
-    parser.add_argument("--timing-output", type=str, default="timing_inference.csv", help="CSV path for timing samples and averages")
+    parser.add_argument("--timing-output", type=str, default=str(paths.METRICS_DIR / "timing_inference.csv"), help="CSV path for timing samples and averages (default: %(default)s)")
     args = parser.parse_args(argv)
     return args
 
@@ -838,19 +630,9 @@ def main(argv):
     args = parse_args(argv)
     print(args)
 
-    pol = "HH"
-    if args.dataset == "nga":
-        args.data_dir = f"/scratch/zb7df/data/{args.dataset}/{args.split}/gt_{pol}"
-        args.min_val = -5000.0
-        args.max_val = 5000.0
-        print(f"Min Val: {args.min_val}, Max Val: {args.max_val}")
-    elif args.dataset == "sandia":
-        args.data_dir = f"/scratch/zb7df/data/{args.dataset}/{args.split}"
-        args.min_val = -500.0
-        args.max_val = 500.0
-        print(f"Min Val: {args.min_val}, Max Val: {args.max_val}")
-    else:
-        raise ValueError("Unknown dataset structure. Please check the data_path.")
+    args.data_dir = paths.data_dir(args.dataset, args.split, args.pol)
+    args.min_val, args.max_val = dataset_range(args.dataset)
+    print(f"Min Val: {args.min_val}, Max Val: {args.max_val}")
 
     # profiles = report_component_profiles(args=args, show_layers=False)
     profiles = None if args.timing_only else report_deepspeed_profile(args=args, show_layers=False)

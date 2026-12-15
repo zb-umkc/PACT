@@ -1,3 +1,9 @@
+#!/bin/bash
+# Traditional-codec benchmarks; appends to results/metrics/results_bench.csv.
+# Run `source scripts/benchmark_setup.sh` first. Arg 1 is the Sandia split folder.
+# Usage (from anywhere):  bash scripts/benchmark.sh test_1024
+cd "$(dirname "$0")/.."
+
 dataset=$1
 
 # ### JPEG2000 ###

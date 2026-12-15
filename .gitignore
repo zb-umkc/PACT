@@ -1,2 +1,15 @@
 saved_models/
 training_logs/
+
+# Python / OS cruft
+__pycache__/
+*.pyc
+.DS_Store
+.ipynb_checkpoints/
+
+# Fresh C++ extension builds (the .so files already in the tree stay tracked)
+build/
+*.egg-info/
+
+# Slurm logs from scripts/sbatch_job.sh
+PACT-*.txt

@@ -10,7 +10,6 @@ from datetime import date
 from tqdm import tqdm
 from PIL import Image
 from pytorch_msssim import ms_ssim, ssim
-import importlib
 
 import torch
 import torch.nn as nn
@@ -23,181 +22,19 @@ from torch.utils.tensorboard import SummaryWriter
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
+from src import paths
+from src.data import Dataset, pad_to_multiple
+from src.losses import LocalLogMSELoss, RateDistortionLoss
+from src.models.factory import ARCHITECTURES, build_model
+# PACT_EGH's version unwraps DDP; it works for all three architectures
 from src.models.PACT_EGH import compute_group_energy
+from src.utils.meters import AverageMeter
 
 # 1. Tells PyTorch to auto-tune and find the fastest GPU math paths
 torch.backends.cudnn.benchmark = True
 
 # 2. Ensures PyTorch uses the highest speed math configurations
 torch.set_float32_matmul_precision('high')
-
-class Dataset(torch.utils.data.Dataset):
-    def __init__(self, dataset, split, pol, transform, arch=None):
-        if dataset == "nga":
-            self.data_dir = f"/scratch/zb7df/data/{dataset}/{split}/gt_{pol}"
-            self.min_val = -5000.0
-            self.max_val = 5000.0
-        elif dataset == "sandia":
-            self.data_dir = f"/scratch/zb7df/data/{dataset}/{split}"
-            self.min_val = -500.0
-            self.max_val = 500.0
-        else:
-            raise ValueError("Unknown dataset structure. Please check the data_path.")
-        
-        self.dataset_list = [f for f in os.listdir(self.data_dir) if os.path.isfile(os.path.join(self.data_dir, f))]
-        self.transform = transform
-        self.arch = arch
-        
-    def __len__(self):
-        return len(self.dataset_list)
-
-    def __getitem__(self, idx):
-        image_path = os.path.join(self.data_dir, self.dataset_list[idx])
-        # W x H x C
-        img_np = np.load(image_path).astype(np.float32)
-
-        # C x W x H
-        img_np = np.stack([img_np[:,:,0], img_np[:,:,1]], axis=0)
-        if self.arch == "AHT":
-            zeros = np.zeros((1, img_np.shape[1], img_np.shape[2]))
-            img_np = np.concatenate([img_np, zeros], axis=0)
-        
-        img = torch.tensor(img_np, dtype=torch.float32)
-        img = (img - self.min_val) / (self.max_val - self.min_val)
-
-        if self.transform:
-            img = self.transform(img)
-        
-        return img
-    
-
-class LocalLogMSELoss(nn.Module):
-    def __init__(self, kernel_size=5, eps=1e-8):
-        super().__init__()
-        self.kernel_size = kernel_size
-        self.eps = eps
-
-    def forward(self, pred, target):
-        sq_error = (target - pred) ** 2
-
-        local_mse = F.avg_pool2d(
-            sq_error,
-            kernel_size=self.kernel_size,
-            stride=1,
-            padding=0   # <-- no padding
-        )
-
-        return torch.log(local_mse + self.eps).mean()
-    
-
-class RateDistortionLoss(nn.Module):
-    """Custom rate distortion loss with a Lagrangian parameter."""
-
-    def __init__(self, lmbda=1e-2, iq_loss="mse", alpha=1.0, gamma=1.0, kernel_size=5, eps=1e-8, min_val=-5000.0, max_val=5000.0):
-        super().__init__()
-        self.iq_loss = iq_loss
-        self.mse = nn.MSELoss()
-        self.l1 = nn.L1Loss()
-        self.lmbda = lmbda
-        self.ea_weights = torch.tensor([0.0, 0.1, 0.3, 0.5])
-        self.gamma = gamma   # EA strength factor (paper uses gamma≈1)
-        self.alpha = alpha
-        self.kernel_size = kernel_size
-        self.eps = eps
-        self.min_val = min_val
-        self.max_val = max_val
-
-        print(f"Loss Min/Max: {self.min_val}/{self.max_val}")
-
-    def convert_to_amp(self, output_iq, target_iq, min_val, max_val):
-        output_iq = torch.clamp(output_iq, 0, 1)
-
-        # (0, 1) -> (min_val, max_val)
-        target_denorm = (target_iq * (max_val - min_val)) + min_val
-        output_denorm = (output_iq * (max_val - min_val)) + min_val
-        amp_max_val = torch.sqrt(torch.tensor(max_val ** 2 + (min_val) ** 2))
-
-        # I/Q -> Amplitude: (0, 1)
-        target_amp = torch.sqrt(torch.sum(target_denorm ** 2, dim=1, keepdim=True))/amp_max_val
-        output_amp = torch.sqrt(torch.sum(output_denorm ** 2, dim=1, keepdim=True))/amp_max_val
-        output_amp = torch.clamp(output_amp, 0, 1)
-
-        return output_amp, target_amp
-
-    def forward(self, output, target):
-
-        N, C, H, W = target.size()
-        out = {}
-        num_pixels = N * H * W
-
-        if C > 2:
-            target = target[:, :2, :, :]
-            output["x_hat"] = output["x_hat"][:, :2, :, :]
-
-        out["bpp_loss"] = sum(
-            (torch.log(likelihoods).sum() / (-math.log(2) * num_pixels))
-            for likelihoods in output["likelihoods"].values()
-        )
-        out['y_bpp'] = torch.log(output['likelihoods']['y']).sum() / (-math.log(2) * num_pixels)
-        out['z_bpp'] = torch.log(output['likelihoods']['z']).sum() / (-math.log(2) * num_pixels)
-
-        # Calculate the EA Loss
-        ea_loss = 0.0
-        for w, ea in zip(self.ea_weights.to(target.device), output["ea_groups"]):
-            ea_loss += w * ea
-            
-        out["ea_loss"] = ea_loss
-        out["mse_loss"] = self.mse(output["x_hat"], target)
-        out["psnr"] = 10 * (torch.log(1 * 1 / out["mse_loss"]) / np.log(10))
-        out["l1_loss"] = self.l1(output["x_hat"], target)
-        # _msssim = ms_ssim(output["x_hat"], target, data_range=1.0).item()
-        # out["msssim_loss"] = 1 - _msssim
-        _ssim = ssim(output["x_hat"], target, data_range=1.0, nonnegative_ssim=True).item()
-        out["ssim_loss"] = 1 - _ssim
-
-        # Calculate the Amp Loss (based on SQNR)
-        output_amp, target_amp = self.convert_to_amp(output["x_hat"], target, self.min_val, self.max_val)
-        sq_error = (target_amp - output_amp) ** 2
-        local_mse = F.avg_pool2d(
-            sq_error,
-            kernel_size=self.kernel_size,
-            stride=1
-        )
-        out["amp_loss"] = torch.log(local_mse + self.eps).mean()
-
-        if self.iq_loss == "mse":
-            out["iq_loss"] = out["mse_loss"]
-
-        elif self.iq_loss == "l1_ssim":
-            out["iq_loss"] = (out["l1_loss"] + out["ssim_loss"]) / 2
-            
-        out["distortion_loss"] = (self.alpha * 255**2 * out["iq_loss"]) + ((1 - self.alpha) * out["amp_loss"])
-        out["loss"] = self.lmbda * out["distortion_loss"] + out["bpp_loss"] + self.gamma * ea_loss
-
-        return out
-    
-
-class AverageMeter:
-    """Compute running average."""
-
-    def __init__(self):
-        self.val = 0
-        self.avg = 0
-        self.sum = 0
-        self.count = 0
-
-    def update(self, val, n=1):
-        # [FIX] Get Python float to prevent graph leak
-        if isinstance(val, torch.Tensor):
-            val = val.detach()
-            if val.numel() > 1:
-                val = val.mean()
-            val = val.item()
-        self.val = val
-        self.sum += val * n
-        self.count += n
-        self.avg = self.sum / self.count
-
 
 class EarlyStopping:
     def __init__(self, patience=10, delta=0):
@@ -498,35 +335,12 @@ def record_latent_statistics(epoch, val_dataloader, model, csv_path, csv_path_no
         model.train()
 
 
-def pad_to_multiple(img, k=64):
-    if isinstance(img, torch.Tensor):
-        # Tensor shape: (C, H, W)
-        _, h, w = img.shape
-        new_w = (w + k - 1) // k * k
-        new_h = (h + k - 1) // k * k
-        pad_w = new_w - w
-        pad_h = new_h - h
-        return torch.nn.functional.pad(img, 
-            (0, pad_w, 0, pad_h), # left, right, top, bottom
-            mode="reflect"
-        )
-    else:
-        w, h = img.size
-        new_w = (w + k - 1) // k * k
-        new_h = (h + k - 1) // k * k
-        pad_w = new_w - w
-        pad_h = new_h - h
-        return transforms.functional.pad(img,
-            (0, 0, pad_w, pad_h),  # left, top, right, bottom
-            padding_mode="reflect"
-        )
-    
-
 def parse_args(argv):
     parser = argparse.ArgumentParser(description="Example training script.")
     parser.add_argument("--run-name", type=str, help="Experiment name in format [arch]/[config]")
-    parser.add_argument("-a", "--architecture", type=str, default="PACT", help="Model architecture (PACT or AHT)")
-    parser.add_argument("-d", "--dataset", type=str, default="nga", help="Dataset")
+    parser.add_argument("-a", "--architecture", type=str, default="PACT", choices=ARCHITECTURES, help="Model architecture: AHT, PACT (SAR-PACT), or PACT_EGH (SAR-PACT+)")
+    parser.add_argument("-d", "--dataset", type=str, default="nga", choices=("nga", "sandia"), help="Dataset")
+    parser.add_argument("--pol", type=str, default="HH", help="Polarization (NGA only; default: %(default)s)")
     parser.add_argument("-e", "--epochs", default=1, type=int, help="Number of epochs (default: %(default)s)")
     parser.add_argument("-lr", "--learning-rate", default=1e-3, type=float, help="Learning rate (default: %(default)s)")
     parser.add_argument("-n", "--num-workers", type=int, default=8, help="Dataloaders threads (default: %(default)s)")
@@ -555,8 +369,8 @@ def main(argv):
     args = parse_args(argv)
     print(args)
 
-    model_dir = os.path.join("/scratch/zb7df/models/", args.run_name, args.dataset)
-    log_dir = os.path.join("/scratch/zb7df/logs/", args.run_name, args.dataset, f"lambda_{args.lmbda}")
+    model_dir = paths.model_dir(args.run_name, args.dataset)
+    log_dir = paths.log_dir(args.run_name, args.dataset, args.lmbda)
 
     if args.seed is not None:
         torch.manual_seed(args.seed)
@@ -571,7 +385,7 @@ def main(argv):
         os.makedirs(model_dir, exist_ok=True)
         os.makedirs(log_dir, exist_ok=True)
 
-    pol = "HH"
+    pol = args.pol
 
     train_dataset = Dataset(
         dataset=args.dataset,
@@ -637,15 +451,13 @@ def main(argv):
             pin_memory=(device == "cuda"),
         )
 
-    if args.architecture == "PACT":
-        net = importlib.import_module(".PACT", f'src.models').PACTModel(
-            dataset=args.dataset,
-            G=args.groups,
-            latent_dct=args.latent_dct,
-            latent_dct_grps=args.latent_dct_grps,
-        )
-    else:
-        net = importlib.import_module(".AHT", f'src.models').AHTModel()
+    net = build_model(
+        args.architecture,
+        dataset=args.dataset,
+        groups=args.groups,
+        latent_dct=args.latent_dct,
+        latent_dct_grps=args.latent_dct_grps,
+    )
 
     if args.size_check: print(net)
     net = net.to(device)
@@ -778,8 +590,9 @@ def main(argv):
             args,
         )
 
-        # Used during Latent DCT experimentation - turn off for final models
-        if not args.size_check and args.architecture == "PACT" and (epoch == 0 or epoch % 50 == 49):
+        # Used during Latent DCT experimentation - turn off for final models.
+        # Only PACT_EGH's g_a supports return_nodct, which this logging needs.
+        if not args.size_check and args.architecture == "PACT_EGH" and (epoch == 0 or epoch % 50 == 49):
             record_latent_statistics(
                 epoch,
                 val_dataloader,

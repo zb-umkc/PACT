@@ -193,7 +193,7 @@ def main(argv):
     )
 
     # Write results to CSV
-    csv_filename = Path(__file__).parent.parent.parent / "results_bench.csv"
+    csv_filename = Path(__file__).parent.parent.parent / "results" / "metrics" / "results_bench.csv"
     date = datetime.now().strftime("%Y-%m-%d")
     dataset_path = args.dataset.lower()
     dataset = "sandia" if "sandia" in dataset_path else "nga"
